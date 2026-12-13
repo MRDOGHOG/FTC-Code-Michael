@@ -1,0 +1,66 @@
+package org.firstinspires.ftc.teamcode.subsystems;
+
+import com.bylazar.configurables.annotations.Configurable;
+import com.bylazar.telemetry.PanelsTelemetry;
+import com.pedropathing.ivy.Command;
+import com.qualcomm.robotcore.hardware.HardwareMap;
+
+import dev.nextftc.control.feedback.PIDController;
+import dev.nextftc.hardware.actuators.NextMotor;
+import dev.nextftc.robot.Mechanism;
+
+@Configurable
+public class Shooter implements Mechanism {
+    private NextMotor shooterMotor;
+
+    private double output;
+    // FIX (on list): were all 0 (never spins). PLACEHOLDERS until Test: Shooter Tune
+    public static double p = 0.0005;
+    public static double i = 0.0002;
+    public static double d = 0.00;
+    public static double kV = 1.0 / 6000; // EXTRA FIX: feedforward, full power ~ 6000 RPM (PLACEHOLDER)
+    private double lastP = p, lastI = i, lastD = d;
+
+    private double currentRPM;
+    public static double targetRPM = 0.00;
+    public static double shootRPM = 3000;
+    public static double unshootRPM = -1000;
+
+
+    PIDController pid = new PIDController(p, i, d);
+    //Don't know how to implement PID w/o feedforward, so I just put these parts in
+
+
+    public Shooter(HardwareMap hardwareMap) {
+        shooterMotor = new NextMotor("shooter"); // EXTRA FIX: hardwareMap.get(NextMotor.class) throws
+        shooterMotor.setZeroPowerBehavior(NextMotor.ZeroPowerBehavior.BRAKE);
+    }
+
+    public Command shoot()   { return instant(() -> targetRPM = shootRPM); }
+    public Command unshoot() { return instant(() -> targetRPM = unshootRPM); }
+    public Command stop()    { return instant(() -> targetRPM = 0.0); }
+
+    public double getRPM() { return currentRPM; } // EXTRA FIX: lets ShooterAdjust read the speed
+    public double getCurrentRPM() { return currentRPM; } // same thing, the name the newer team code uses
+
+    @Override
+    public void periodic() {
+        // 1. measure: velocity is ticks/sec, convert to RPM
+        currentRPM = shooterMotor.getEncoderVelocity().getMagnitude() * (60 / (2 * Math.PI));
+
+        // 2. calculate
+        if (p != lastP || i != lastI || d != lastD) { // EXTRA FIX: rebuild so Panels changes apply
+            pid = new PIDController(p, i, d);
+            lastP = p; lastI = i; lastD = d;
+        }
+        output = kV * targetRPM + pid.calculate(targetRPM - currentRPM); // EXTRA FIX: feedforward + PID
+        output = Math.max(-1, Math.min(1, output));
+
+        // 3. apply
+        shooterMotor.setThrottle(output);
+
+        PanelsTelemetry.INSTANCE.getTelemetry().addData("Shooter/currentRPM", currentRPM);
+        PanelsTelemetry.INSTANCE.getTelemetry().addData("Shooter/targetRPM", targetRPM);
+    }
+
+}

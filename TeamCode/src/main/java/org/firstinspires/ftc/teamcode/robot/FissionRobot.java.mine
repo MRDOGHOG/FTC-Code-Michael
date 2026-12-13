@@ -1,0 +1,169 @@
+package org.firstinspires.ftc.teamcode.robot;
+
+
+import static com.pedropathing.ivy.commands.Commands.lazy;
+import static com.pedropathing.ivy.commands.Commands.waitMs;
+import static com.pedropathing.ivy.groups.Groups.deadline;
+import static com.pedropathing.ivy.groups.Groups.parallel;
+import static com.pedropathing.ivy.groups.Groups.sequential;
+
+
+import androidx.annotation.NonNull;
+
+
+import com.pedropathing.follower.Follower;
+import com.pedropathing.ivy.Command;
+import com.qualcomm.robotcore.hardware.Gamepad;
+
+
+import org.firstinspires.ftc.teamcode.pedro.Constants;
+import org.firstinspires.ftc.teamcode.subsystems.Brake;
+import org.firstinspires.ftc.teamcode.subsystems.Gate;
+import org.firstinspires.ftc.teamcode.subsystems.Intake;
+import org.firstinspires.ftc.teamcode.subsystems.Ramp;
+import org.firstinspires.ftc.teamcode.subsystems.Shooter;
+import org.firstinspires.ftc.teamcode.subsystems.Transfer;
+
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+
+
+import dev.nextftc.hardware.RobotController;
+import dev.nextftc.hardware.actuators.NextMotor;
+import dev.nextftc.robot.Mechanism;
+import dev.nextftc.robot.NextRobot;
+import dev.nextftc.robot.drive.DriveCommands;
+
+
+// Reference: https://nextftc.dev/robot/nextrobot/
+public class FissionRobot implements NextRobot {
+    NextMotor frontLeft = new NextMotor("frontLeft");
+    NextMotor frontRight = new NextMotor("frontRight");
+    NextMotor backLeft = new NextMotor("backLeft");
+    NextMotor backRight = new NextMotor("backRight");
+    // FIX (on list): was BlocksOpModeCompanion.hardwareMap (null outside Blocks)
+    private final Brake brake = new Brake(RobotController.hardwareMap());
+    private final Gate gate = new Gate(RobotController.hardwareMap());
+    private final Intake intake = new Intake(RobotController.hardwareMap());
+    private final Shooter shooter = new Shooter(RobotController.hardwareMap());
+    private final Transfer transfer = new Transfer(RobotController.hardwareMap());
+    private final Ramp ramp = new Ramp();
+    // FIX (on list): Set.of isn't on the Control Hub's Android; built once since getMechanisms() runs every loop
+    private final Set<Mechanism> mechanisms = new HashSet<>(Arrays.asList(brake, intake, shooter, transfer, ramp, gate));
+    public static double SPINUP_MS = 800; // EXTRA FIX: let the flywheel get up to speed before feeding (tune)
+    private Follower follower;
+    public FissionRobot() {}
+
+
+    public Brake getBrake(){
+        return brake;
+    }
+    public Gate getGate(){
+        return gate;
+    }
+    public Intake getIntake(){
+        return intake;
+    }
+    public Shooter getShooter(){
+        return shooter;
+    }
+    public Transfer getTransfer(){
+        return transfer;
+    }
+    public Ramp getRamp(){
+        return ramp;
+    }
+    public Follower getFollower(){
+        if(follower == null){
+            follower = Constants.create(RobotController.hardwareMap());
+        }
+        return follower;
+    }
+
+
+    @NonNull
+    @Override
+    public Set<Mechanism> getMechanisms() {
+        return mechanisms;
+    }
+
+
+    public Command init(){
+        return parallel(
+                shooter.shoot(),
+                brake.brakeUp(),
+                transfer.stop(),
+                intake.stop(),
+                ramp.rampUp()
+        );
+    }
+
+
+    public Command launch(){
+        return sequential(
+                shooter.shoot(),
+                waitMs(SPINUP_MS), // EXTRA FIX: spin up first
+                brake.brakeDown(),
+                deadline(waitMs(2000), transfer.transfer()), // FIX (on list): transfer() is infinite(), so the wait ends it
+                parallel(
+                        shooter.stop(),
+                        transfer.stop()
+                ),
+                brake.brakeUp()
+        );
+    }
+    // Don't know if this works; I'm basing it on example code.
+    public void startDrive(Gamepad gamepad){
+        DriveCommands.mecanumDriveFieldCentric(
+                frontLeft,
+                frontRight,
+                backLeft,
+                backRight,
+                gamepad,
+                () -> getFollower() == null ? 0.0 : getFollower().pose().heading() // FIX (on list): was the follower field (null)
+        ).schedule();
+    }
+
+    public Command toggleIntake(){ // EXTRA FIX: lazy = decides when it runs, not when the button is bound
+        return lazy(() -> {
+        if(intake.isIntaking){
+            return parallel(
+                    intake.outtake(),
+                    ramp.rampUp()
+            );
+        } else {
+            return parallel(
+                    intake.intake(),
+                    ramp.rampDown()
+            );
+        }
+        });
+    }
+
+    public Command fullOuttake(){
+        return parallel(
+                intake.outtake(),
+                transfer.untransfer(),
+                ramp.rampUp()
+        );
+    }
+
+    public Command toggleRamp(){ // EXTRA FIX: lazy
+        return lazy(() -> ramp.isUp ? ramp.rampDown() : ramp.rampUp());
+    }
+
+    public Command toggleBrake(){ // EXTRA FIX: lazy
+        return lazy(() -> brake.isUp ? brake.brakeDown() : brake.brakeUp());
+    }
+
+
+    // Called once per loop, before any of your mechanisms’ periodic() methods.
+    // Use it for robot-wide logic that doesn’t belong to any single mechanism.
+    public void periodic() {}
+
+
+    // reset align(later),
+}
+

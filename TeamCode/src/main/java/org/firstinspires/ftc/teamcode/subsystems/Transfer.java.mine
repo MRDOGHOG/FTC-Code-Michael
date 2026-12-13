@@ -1,0 +1,26 @@
+package org.firstinspires.ftc.teamcode.subsystems;
+
+import com.bylazar.configurables.annotations.Configurable;
+import com.pedropathing.ivy.Command;
+import com.qualcomm.robotcore.hardware.HardwareMap;
+
+import dev.nextftc.hardware.actuators.NextMotor;
+import dev.nextftc.robot.Mechanism;
+
+@Configurable
+public class Transfer implements Mechanism {
+    private NextMotor transferMotor;
+
+    public static double tP = 0.8;
+    public static double uP = -0.6;
+
+    public Transfer(HardwareMap hardwareMap) {
+        transferMotor = new NextMotor("transfer"); // EXTRA FIX: hardwareMap.get(NextMotor.class) throws
+        transferMotor.setZeroPowerBehavior(NextMotor.ZeroPowerBehavior.BRAKE);
+    }
+
+    public Command transfer() { return infinite(() -> transferMotor.setThrottle(tP)); }
+    public Command untransfer() { return infinite(() -> transferMotor.setThrottle(uP)); }
+    public Command stop() { return instant(() -> transferMotor.setThrottle(0.0)); }
+}
+

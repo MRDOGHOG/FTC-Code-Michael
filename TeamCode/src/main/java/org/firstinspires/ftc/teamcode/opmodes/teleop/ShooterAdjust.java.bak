@@ -1,0 +1,280 @@
+package org.firstinspires.ftc.teamcode.opmodes.teleop;
+
+import com.qualcomm.robotcore.hardware.Gamepad;
+
+import org.firstinspires.ftc.teamcode.robot.FissionRobot;
+import org.firstinspires.ftc.teamcode.subsystems.Shooter;
+
+import java.io.FileWriter;
+
+import dev.nextftc.robot.Telemetry;
+import dev.nextftc.robot.opmode.BulkReadHook;
+import dev.nextftc.robot.opmode.NextOpMode;
+import dev.nextftc.robot.opmode.NextTeleop;
+
+/**
+ * Shooter Adjust: put the robot at a shooting spot, feed it balls, and it tunes itself.
+ *
+ * Every shot does two things:
+ *   1. PID (automatic, nothing to press): a ball going through knocks the flywheel RPM down; the encoder
+ *      times how fast it comes back. It tries p / i a bit higher, then a bit lower, keeps whatever recovers
+ *      faster, and takes smaller steps until nothing helps.
+ *   2. SPEED (you answer the prompt on the Driver Station after each shot):
+ *        DPAD DOWN = SHORT (undershot)    A = IN    DPAD UP = LONG (overshot)
+ *        B = FAILED (jammed, hit the rim weird, didn't really shoot): nothing changes, it's just logged
+ *      Short -> more RPM, long -> less. Every time the answer flips it nudges by half as much, so it closes in.
+ *      3 INs in a row = that spot's RPM is found.
+ *
+ * Gamepad 1: RIGHT TRIGGER = shoot one (it waits until the flywheel is at speed), Y = undo the last answer,
+ * X = save. Results show on the screen and go to /sdcard/FIRST/shooter_adjust.txt: copy them into Shooter.java
+ * (shootRPM, p, i) - they reset when the OpMode restarts.
+ */
+@NextTeleop(name = "Shooter Adjust")
+public class ShooterAdjust extends NextOpMode {
+    public static boolean AUTO_PID = true;           // false = only adjust the RPM
+    public static double READY_BAND = 0.03;          // at speed = within 3% of the target ...
+    public static double READY_HOLD_S = 0.4;         // ... for this long
+    public static double FEED_TIMEOUT_S = 2.0;       // no RPM dip this long after feeding = no ball came
+
+    private enum Step { SPINNING, READY, FIRING, RECOVERING, ASKING, DONE }
+
+    private final FissionRobot robot;
+    private final Shooter shooter;
+    private final Gamepad prev = new Gamepad();
+    private Step step = Step.SPINNING;
+    private double t0, stepT, steadyT;
+    private int shots, fails, ins;
+    private final SpeedSearch speed = new SpeedSearch(Shooter.shootRPM);
+    private final GainSearch gains = new GainSearch(new double[] {Shooter.p, Shooter.i});
+    private final ShotWatcher watch = new ShotWatcher();
+    private double[] lastSpeedState;                 // for undo
+    private String lastAnswer = "-";
+
+    public ShooterAdjust(FissionRobot robot) {
+        super(robot, BulkReadHook.INSTANCE);
+        this.robot = robot;
+        this.shooter = robot.getShooter();
+    }
+
+    @Override
+    public void start() {
+        robot.init().schedule();                     // brake up, transfer / intake off
+        t0 = now();
+        Shooter.targetRPM = Shooter.shootRPM;
+        step = Step.SPINNING;
+    }
+
+    @Override
+    public void periodic() {
+        double t = now();
+        Gamepad g = gamepad1;
+        boolean rt = g.right_trigger > 0.5 && prev.right_trigger <= 0.5;
+        boolean a = g.a && !prev.a, b = g.b && !prev.b, x = g.x && !prev.x, y = g.y && !prev.y;
+        boolean up = g.dpad_up && !prev.dpad_up, down = g.dpad_down && !prev.dpad_down;
+        prev.copy(g);
+        double rpm = shooter.getRPM();
+
+        if (x) save();
+        if (y && lastSpeedState != null) {           // undo the last answer
+            speed.restore(lastSpeedState);
+            Shooter.shootRPM = Shooter.targetRPM = speed.value;
+            lastSpeedState = null;
+            lastAnswer = "undone";
+        }
+
+        switch (step) {
+            case SPINNING:                            // wait until the flywheel holds its speed
+            case READY:
+                Shooter.targetRPM = Shooter.shootRPM;
+                if (Math.abs(rpm - Shooter.targetRPM) > READY_BAND * Shooter.targetRPM) { steadyT = t; step = Step.SPINNING; }
+                else if (t - steadyT > READY_HOLD_S) step = Step.READY;
+                if (step == Step.READY && rt) {
+                    robot.getBrake().brakeDown().schedule();
+                    robot.getTransfer().transfer().schedule();
+                    stepT = t;
+                    step = Step.FIRING;
+                }
+                break;
+            case FIRING:                              // wait for the ball to hit the flywheel (RPM dip)
+                if (watch.update(t, rpm, Shooter.targetRPM) || watch.busy()) {
+                    stopFeed();
+                    step = Step.RECOVERING;
+                } else if (t - stepT > FEED_TIMEOUT_S) {
+                    stopFeed();
+                    lastAnswer = "no ball came through - feed one and press RT again";
+                    step = Step.SPINNING;
+                }
+                break;
+            case RECOVERING:                          // time how fast the speed comes back
+                if (watch.update(t, rpm, Shooter.targetRPM)) {
+                    shots++;
+                    if (AUTO_PID && !gains.done()) {
+                        gains.report(ShotWatcher.cost(watch.last));
+                        double[] v = gains.current();
+                        Shooter.p = v[0];
+                        Shooter.i = v[1];
+                    }
+                    step = Step.ASKING;
+                }
+                break;
+            case ASKING:
+                int dir = down ? +1 : up ? -1 : a ? 0 : b ? 9 : 99;
+                if (dir == 99) break;
+                if (dir == 9) {
+                    fails++;
+                    lastAnswer = "FAILED (logged, RPM not changed)";
+                } else {
+                    lastSpeedState = speed.state();
+                    speed.answer(dir);
+                    ins = dir == 0 ? ins + 1 : 0;
+                    lastAnswer = dir > 0 ? "SHORT -> more RPM" : dir < 0 ? "LONG -> less RPM" : "IN";
+                    Shooter.shootRPM = speed.value;
+                }
+                save();
+                step = speed.done() ? Step.DONE : Step.SPINNING;
+                steadyT = t;
+                break;
+            case DONE:
+                Shooter.targetRPM = Shooter.shootRPM;
+                if (rt) { step = Step.SPINNING; steadyT = t; }   // keep shooting to double-check
+                break;
+        }
+
+        Telemetry.log("step", step == Step.ASKING ? "HOW WAS IT?  dpad DOWN short | A in | dpad UP long | B failed"
+                : step == Step.READY ? "READY - right trigger to shoot"
+                : step == Step.DONE ? "DONE - 3 in a row. Copy the numbers below (X saves them)"
+                : step.toString());
+        Telemetry.log("flywheel", String.format("%.0f RPM (target %.0f)", rpm, Shooter.targetRPM));
+        Telemetry.log("shootRPM", String.format("%.0f   (nudge %.0f%%)", Shooter.shootRPM, 100 * speed.step));
+        Telemetry.log("PID", String.format("p %.6f  i %.6f  %s", Shooter.p, Shooter.i,
+                !AUTO_PID ? "(auto off)" : gains.done() ? "(settled)" : "(tuning)"));
+        Telemetry.log("shots", String.format("%d  (in a row: %d, failed: %d)  last: %s", shots, ins, fails, lastAnswer));
+        Telemetry.log("buttons", "RT shoot | Y undo | X save");
+    }
+
+    @Override
+    public void end() {
+        stopFeed();
+        save();
+    }
+
+    private void stopFeed() {
+        robot.getTransfer().stop().schedule();
+        robot.getBrake().brakeUp().schedule();
+    }
+
+    private double now() { return System.nanoTime() / 1e9; }
+
+    private void save() {
+        try (FileWriter w = new FileWriter("/sdcard/FIRST/shooter_adjust.txt")) {
+            w.write(String.format("Shooter.shootRPM = %.0f;%nShooter.p = %.6f;%nShooter.i = %.6f;%n", Shooter.shootRPM, Shooter.p, Shooter.i));
+            w.write(String.format("// %d shots, %d failed, %d in a row at the end%n", shots, fails, ins));
+        } catch (Exception ignored) {
+            // still on the Driver Station screen
+        }
+    }
+
+    // ---- the maths (kept in this file so it's one file to add) ------------------------------------
+
+    /** Spots a shot from the RPM dip and times the recovery. */
+    static final class ShotWatcher {
+        static final double DIP = 0.05, BAND = 0.02, HOLD_S = 0.2, GIVE_UP_S = 2.0;
+        private int state;                 // 0 steady, 1 dipped, 2 back in band
+        private double tShot, tBack, maxAfter;
+        double[] last;                     // {recovery s, overshoot fraction}
+
+        boolean busy() { return state != 0; }
+
+        /** true when a shot's recovery has just been measured (see last). */
+        boolean update(double t, double rpm, double target) {
+            if (target <= 0) { state = 0; return false; }
+            double e = (rpm - target) / target;
+            if (state == 0) {
+                if (e < -DIP) { state = 1; tShot = t; maxAfter = 0; }
+                return false;
+            }
+            if (state == 1) {
+                if (t - tShot > GIVE_UP_S) return finish(GIVE_UP_S);
+                if (Math.abs(e) < BAND) { state = 2; tBack = t; }
+                return false;
+            }
+            maxAfter = Math.max(maxAfter, e);
+            if (Math.abs(e) >= BAND) { state = 1; return false; }
+            return t - tBack >= HOLD_S && finish(tBack - tShot);
+        }
+
+        private boolean finish(double rec) {
+            last = new double[] {rec, Math.max(0, maxAfter)};
+            state = 0;
+            return true;
+        }
+
+        /** Recovery time, plus overshoot counted heavily (overshoot = about to oscillate). */
+        static double cost(double[] s) { return s[0] + 3 * s[1]; }
+    }
+
+    /** Try each gain a bit higher, then lower; keep what helps; smaller steps when nothing does. */
+    static final class GainSearch {
+        private final double[] val, step;
+        private int idx, phase, n;         // phase 0 = measure, 1 = try higher, 2 = try lower
+        private double base, sum;
+
+        GainSearch(double[] start) {
+            val = start.clone();
+            for (int k = 0; k < val.length; k++) if (val[k] <= 0) val[k] = 1e-4;   // can't scale 0
+            step = new double[start.length];
+            java.util.Arrays.fill(step, 0.3);
+        }
+
+        double[] current() {
+            double[] v = val.clone();
+            if (phase == 1) v[idx] *= 1 + step[idx];
+            if (phase == 2) v[idx] *= 1 - step[idx];
+            return v;
+        }
+
+        boolean done() {
+            for (double s : step) if (s >= 0.04) return false;
+            return true;
+        }
+
+        void report(double cost) {
+            if (done()) return;
+            sum += cost;
+            if (++n < 2) return;           // 2 shots per try (one is noisy)
+            double avg = sum / n;
+            sum = 0;
+            n = 0;
+            if (phase == 0) { base = avg; phase = 1; return; }
+            if (avg < base) {
+                val[idx] *= phase == 1 ? 1 + step[idx] : 1 - step[idx];
+                base = avg;
+                return;
+            }
+            if (phase == 1) { phase = 2; return; }
+            step[idx] /= 2;
+            do { idx = (idx + 1) % val.length; } while (step[idx] < 0.04 && !done());
+            phase = 0;
+        }
+    }
+
+    /** RPM from short / in / long answers: halve the nudge every time the answer flips. */
+    static final class SpeedSearch {
+        double value, step = 0.08;
+        private int lastDir, insRow;
+
+        SpeedSearch(double start) { value = start; }
+
+        void answer(int dir) {             // +1 short, -1 long, 0 in
+            if (dir == 0) { insRow++; return; }
+            insRow = 0;
+            if (lastDir != 0 && dir != lastDir) step = Math.max(0.01, step / 2);
+            lastDir = dir;
+            value *= 1 + dir * step;
+        }
+
+        boolean done() { return insRow >= 3; }
+        double[] state() { return new double[] {value, step, lastDir, insRow}; }
+        void restore(double[] s) { value = s[0]; step = s[1]; lastDir = (int) s[2]; insRow = (int) s[3]; }
+    }
+}

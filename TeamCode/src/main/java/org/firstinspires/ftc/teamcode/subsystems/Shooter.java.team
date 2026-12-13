@@ -1,0 +1,63 @@
+package org.firstinspires.ftc.teamcode.subsystems;
+
+import com.bylazar.configurables.annotations.Configurable;
+import com.bylazar.telemetry.PanelsTelemetry;
+import com.pedropathing.ivy.Command;
+import com.qualcomm.robotcore.hardware.HardwareMap;
+
+import dev.nextftc.control.feedback.PIDController;
+import dev.nextftc.hardware.actuators.NextMotor;
+import dev.nextftc.robot.Mechanism;
+
+@Configurable
+public class Shooter implements Mechanism {
+    private NextMotor shooterMotor;
+
+    private double output;
+    public static double p = 0.0003;
+    public static double i = 0.00;
+    public static double d = 0.00;
+
+    private double currentRPM;
+    public static double targetRPM = 0.00;
+    public static double shootRPM = 3000;
+    public static double unshootRPM = -1000;
+
+
+    PIDController pid = new PIDController(p, i, d);
+    //Don't know how to implement PID w/o feedforward, so I just put these parts in
+
+
+    public Shooter(HardwareMap hardwareMap) {
+        shooterMotor = new NextMotor("shooter");
+        shooterMotor.setZeroPowerBehavior(NextMotor.ZeroPowerBehavior.BRAKE);
+    }
+
+    public Command shoot()   { return instant(() -> targetRPM = shootRPM); }
+    public Command unshoot() { return instant(() -> targetRPM = unshootRPM); }
+    public Command stop()    { return instant(() -> targetRPM = 0.0); }
+
+    /** Shooter speed in RPM, as measured by the control loop on its last periodic() run. */
+    public double getCurrentRPM() { return currentRPM; }
+
+    @Override
+    public void periodic() {
+        // 0. apply the current gains, so edits in Panels take effect
+        pid.getCoefficients().kP = p;
+        pid.getCoefficients().kI = i;
+        pid.getCoefficients().kD = d;
+
+        // 1. measure: velocity is ticks/sec, convert to RPM
+        currentRPM = shooterMotor.getEncoderVelocity().getMagnitude() * (60 / (2 * Math.PI));
+
+        // 2. calculate
+        output = pid.calculate(targetRPM - currentRPM);
+
+        // 3. apply
+        shooterMotor.setThrottle(output);
+
+        PanelsTelemetry.INSTANCE.getTelemetry().addData("Shooter/currentRPM", currentRPM);
+        PanelsTelemetry.INSTANCE.getTelemetry().addData("Shooter/targetRPM", targetRPM);
+    }
+
+}

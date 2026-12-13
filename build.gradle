@@ -1,0 +1,40 @@
+/**
+ * Top-level build file for ftc_app project.
+ *
+ * It is extraordinarily rare that you will ever need to edit this file.
+ */
+
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+}
+
+plugins {
+    // Note for FTC Teams: Do not modify this yourself.
+    id 'com.android.application' version '9.5.1' apply false
+    id 'com.android.library' version '9.5.1' apply false
+}
+
+// This is now required because aapt2 has to be downloaded from the
+// google() repository beginning with version 3.2 of the Android Gradle Plugin
+allprojects {
+    repositories {
+        mavenCentral()
+        google()
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+// MICHAEL-empty-test-tasks: Android Studio's Build button asks for these; AGP 9 doesn't make them.
+subprojects {
+    afterEvaluate { p ->
+        ['unitTestClasses', 'androidTestClasses'].each { n ->
+            if (p.tasks.findByName(n) == null) { p.tasks.register(n) }
+        }
+    }
+}
